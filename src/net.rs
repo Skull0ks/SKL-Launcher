@@ -1,4 +1,5 @@
 use crate::i18n::{self, Lang};
+use crate::UserEvent;
 use reqwest::blocking::Client;
 use sha1::{Digest, Sha1};
 use std::fs::{self, File};
@@ -7,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc::Sender, Mutex};
 use std::time::{Duration, Instant};
+use winit::event_loop::EventLoopProxy;
 
-pub const USER_AGENT: &str = "SKL-Launcher/1.0";
+pub const USER_AGENT: &str = "SKL-Launcher/1.0.1";
 
 #[derive(Debug, Clone)]
 pub struct VersionEntry {
@@ -43,16 +45,42 @@ pub enum UiEvent {
 pub struct Reporter {
     tx: Sender<UiEvent>,
     ctx: egui::Context,
+    window_proxy: Option<EventLoopProxy<UserEvent>>,
 }
 
 impl Reporter {
     pub fn new(tx: Sender<UiEvent>, ctx: egui::Context) -> Self {
-        Self { tx, ctx }
+        Self {
+            tx,
+            ctx,
+            window_proxy: None,
+        }
+    }
+
+    pub fn with_window_proxy(mut self, proxy: EventLoopProxy<UserEvent>) -> Self {
+        self.window_proxy = Some(proxy);
+        self
     }
 
     pub fn send(&self, ev: UiEvent) {
         let _ = self.tx.send(ev);
         self.ctx.request_repaint();
+    }
+
+    /// Показывает/скрывает окно лаунчера напрямую через event loop.
+    /// Нужно потому, что скрытое окно не получает RedrawRequested,
+    /// и обычные UiEvent не успевают обрабатываться.
+    pub fn set_window_visible(&self, visible: bool) {
+        if let Some(proxy) = &self.window_proxy {
+            let _ = proxy.send_event(UserEvent::SetWindowVisible(visible));
+        } else {
+            let _ = self.tx.send(if visible {
+                UiEvent::ShowWindow
+            } else {
+                UiEvent::HideWindow
+            });
+            self.ctx.request_repaint();
+        }
     }
 
     pub fn status(&self, s: impl Into<String>) {

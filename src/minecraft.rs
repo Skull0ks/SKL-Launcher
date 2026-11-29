@@ -1372,7 +1372,7 @@ pub fn launch_game(params: LaunchParams, rep: Reporter) {
         rep.status(i18n::strings(lang).game_run);
         if params.hide_on_launch {
             hidden = true;
-            rep.send(UiEvent::HideWindow);
+            rep.set_window_visible(false);
         }
 
         let stdout = child.stdout.take();
@@ -1417,7 +1417,7 @@ pub fn launch_game(params: LaunchParams, rep: Reporter) {
         rep.log(i18n::tr_err_log(lang, &e));
     }
     if hidden {
-        rep.send(UiEvent::ShowWindow);
+        rep.set_window_visible(true);
     }
     rep.send(UiEvent::Finished);
 }

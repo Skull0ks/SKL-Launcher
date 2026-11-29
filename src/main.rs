@@ -19,8 +19,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
-enum UserEvent {
+pub(crate) enum UserEvent {
     Repaint,
+    SetWindowVisible(bool),
 }
 
 struct Runner {
@@ -91,7 +92,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             None,
         );
 
-        let app = ui::SklApp::new(&self.egui_ctx);
+        let app = ui::SklApp::new(&self.egui_ctx, self.proxy.clone());
 
         self.window = Some(window.clone());
         self._sb_ctx = Some(sb_ctx);
@@ -107,6 +108,15 @@ impl ApplicationHandler<UserEvent> for Runner {
             UserEvent::Repaint => {
                 if let Some(w) = &self.window {
                     w.request_redraw();
+                }
+            }
+            UserEvent::SetWindowVisible(visible) => {
+                if let Some(w) = &self.window {
+                    w.set_visible(visible);
+                    if visible {
+                        w.focus_window();
+                        w.request_redraw();
+                    }
                 }
             }
         }

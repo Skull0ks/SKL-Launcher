@@ -5,6 +5,7 @@ use crate::minecraft::{
     launch_game, version_installed, LaunchParams, Loader,
 };
 use crate::net::{OptiFineEntry, Reporter, UiEvent, VersionEntry};
+use crate::UserEvent;
 use egui::{
     Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin, Pos2, Rect,
     RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, Vec2,
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
+use winit::event_loop::EventLoopProxy;
 
 const BG: Color32 = Color32::from_rgb(16, 16, 22);
 const CARD: Color32 = Color32::from_rgb(26, 26, 36);
@@ -435,6 +437,7 @@ pub struct SklApp {
 
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
+    window_proxy: EventLoopProxy<UserEvent>,
     last_refresh: Instant,
     last_frame: Instant,
     particles: Vec<Particle>,
@@ -445,7 +448,7 @@ pub struct SklApp {
 }
 
 impl SklApp {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(ctx: &egui::Context, window_proxy: EventLoopProxy<UserEvent>) -> Self {
         setup_fonts(ctx);
         setup_style(ctx);
 
@@ -499,6 +502,7 @@ impl SklApp {
             alert_msg: None,
             tx,
             rx,
+            window_proxy,
             last_refresh: Instant::now(),
             last_frame: Instant::now(),
             particles: Vec::new(),
@@ -752,7 +756,8 @@ impl SklApp {
             manifest_entry,
             optifine_entry,
         };
-        let rep = Reporter::new(self.tx.clone(), ctx.clone());
+        let rep = Reporter::new(self.tx.clone(), ctx.clone())
+            .with_window_proxy(self.window_proxy.clone());
         std::thread::spawn(move || launch_game(params, rep));
     }
 
