@@ -1074,8 +1074,19 @@ impl SklApp {
             });
         }
 
-        if self.cfg.anim {
-            ctx.request_repaint_after(Duration::from_millis(33));
+        // Only request repaint when there's actual work to do:
+        // - Particles are animating: use lower 15 FPS (67ms) to save CPU
+        // - App is busy (downloading, launching): use 30 FPS (33ms) for smooth progress
+        // - Otherwise: no repaint (0% render CPU when idle)
+        let (needs_repaint, interval_ms) = if self.busy {
+            (true, 33) // 30 FPS for smooth progress bars
+        } else if self.cfg.anim && !self.particles.is_empty() {
+            (true, 67) // 15 FPS for idle particle animation
+        } else {
+            (false, 0)
+        };
+        if needs_repaint {
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
         let s = i18n::strings(self.lang);
