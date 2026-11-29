@@ -1,0 +1,1357 @@
+use crate::config::{initial_lang, open_path, total_ram_mb, Config, Paths, APP_NAME, IS_WIN, SHARED_DIRS};
+use crate::i18n::{self, Lang};
+use crate::minecraft::{
+    fetch_fabric, fetch_forge, fetch_manifest, fetch_optifine, launch_game, version_installed,
+    LaunchParams, Loader,
+};
+use crate::net::{OptiFineEntry, Reporter, UiEvent, VersionEntry};
+use egui::{
+    Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin, Pos2, Rect,
+    RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, Vec2,
+};
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const BG: Color32 = Color32::from_rgb(16, 16, 22);
+const CARD: Color32 = Color32::from_rgb(26, 26, 36);
+const FIELD: Color32 = Color32::from_rgb(38, 38, 51);
+const FG: Color32 = Color32::from_rgb(236, 236, 243);
+const MUTED: Color32 = Color32::from_rgb(138, 138, 156);
+const ACC: Color32 = Color32::from_rgb(74, 222, 128);
+const ACC2: Color32 = Color32::from_rgb(34, 197, 94);
+const DARK_FG: Color32 = Color32::from_rgb(11, 26, 16);
+const LOG_BG: Color32 = Color32::from_rgb(14, 14, 20);
+const BUSY_BG: Color32 = Color32::from_rgb(58, 58, 74);
+
+pub const LOGO_BYTES: &[u8] = include_bytes!("../skl-launcher.png");
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+struct Particle {
+    x: f32,
+    y: f32,
+    size: f32,
+    speed: f32,
+    dx: f32,
+    color: Color32,
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(123456789);
+        Self(seed | 1)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let proportional_candidates: &[(&str, &str)] = if cfg!(target_os = "windows") {
+        &[
+            ("sys_ui", "C:\\Windows\\Fonts\\segoeui.ttf"),
+            ("sys_sym", "C:\\Windows\\Fonts\\seguisym.ttf"),
+            ("sys_emj", "C:\\Windows\\Fonts\\seguiemj.ttf"),
+        ]
+    } else {
+        &[
+            ("sys_ui", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            ("sys_ui_alt", "/usr/share/fonts/TTF/DejaVuSans.ttf"),
+            ("sys_lib", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            ("sys_noto", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        ]
+    };
+
+    let mut idx = 0;
+    for (name, path) in proportional_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts
+                .font_data
+                .insert((*name).to_string(), FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(idx, (*name).to_string());
+            idx += 1;
+        }
+    }
+
+    let mono_candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            "C:\\Windows\\Fonts\\consola.ttf",
+            "C:\\Windows\\Fonts\\lucon.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ]
+    };
+
+    for path in mono_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts
+                .font_data
+                .insert("sys_mono".to_string(), FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "sys_mono".to_string());
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = CARD;
+    style.visuals.extreme_bg_color = FIELD;
+    style.visuals.window_rounding = Rounding::ZERO;
+    style.visuals.menu_rounding = Rounding::ZERO;
+
+    let set_flat = |w: &mut egui::style::WidgetVisuals, bg: Color32, fg: Color32| {
+        w.bg_fill = bg;
+        w.weak_bg_fill = bg;
+        w.bg_stroke = Stroke::NONE;
+        w.fg_stroke = Stroke::new(1.0_f32, fg);
+        w.rounding = Rounding::ZERO;
+    };
+
+    set_flat(&mut style.visuals.widgets.noninteractive, FIELD, FG);
+    set_flat(&mut style.visuals.widgets.inactive, FIELD, FG);
+    set_flat(&mut style.visuals.widgets.hovered, mix(FIELD, ACC, 0.25), FG);
+    set_flat(&mut style.visuals.widgets.active, ACC2, DARK_FG);
+    set_flat(&mut style.visuals.widgets.open, FIELD, FG);
+
+    style.visuals.selection.bg_fill = ACC;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, DARK_FG);
+    ctx.set_style(style);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flat_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    font_size: f32,
+    bold: bool,
+    bg: Color32,
+    hover_bg: Color32,
+    fg: Color32,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() { hover_bg } else { bg };
+        ui.painter().rect_filled(rect, Rounding::ZERO, fill);
+        let font_id = if bold {
+            egui::FontId::new(font_size, FontFamily::Proportional)
+        } else {
+            egui::FontId::proportional(font_size)
+        };
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, fg);
+        let pos = Pos2::new(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn draw_custom_slider(ui: &mut egui::Ui, value: &mut u32, lo: u32, hi: u32, step: u32) -> bool {
+    let width = ui.available_width();
+    let height = 38.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let mut changed = false;
+    let pad = 16.0;
+    let usable = (rect.width() - 2.0 * pad).max(1.0);
+
+    if (resp.clicked() || resp.dragged()) && rect.width() > 0.0 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - (rect.min.x + pad)) / usable).clamp(0.0, 1.0);
+            let raw = lo as f32 + frac * (hi - lo) as f32;
+            let snapped = ((raw / step as f32).round() as u32 * step).clamp(lo, hi);
+            if snapped != *value {
+                *value = snapped;
+                changed = true;
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let y = rect.center().y;
+        let x0 = rect.min.x + pad;
+        let x1 = rect.max.x - pad;
+        let frac = (*value - lo) as f32 / (hi - lo).max(1) as f32;
+        let x = x0 + usable * frac;
+
+        painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(8.0_f32, FIELD));
+        painter.circle_filled(Pos2::new(x0, y), 4.0, ACC);
+        painter.circle_filled(Pos2::new(x1, y), 4.0, FIELD);
+        if x > x0 {
+            painter.line_segment([Pos2::new(x0, y), Pos2::new(x, y)], Stroke::new(8.0_f32, ACC));
+        }
+
+        let r = if resp.hovered() || resp.dragged() { 15.0 } else { 12.0 };
+        painter.circle_filled(Pos2::new(x, y), r + 5.0, mix(CARD, ACC, 0.18));
+        painter.circle_filled(Pos2::new(x, y), r, ACC);
+        painter.circle_filled(Pos2::new(x, y), (r - 5.0).max(2.0), Color32::WHITE);
+    }
+
+    changed
+}
+
+fn draw_flat_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected: &mut String,
+    options: &[String],
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    let width = ui.available_width();
+    let popup_id = ui.make_persistent_id(id_salt);
+    let mut is_open = ui.memory(|m| m.is_popup_open(popup_id));
+
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(width, 32.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+
+    if enabled && resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+        is_open = !is_open;
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bg = if enabled && resp.hovered() {
+            mix(FIELD, ACC, 0.12)
+        } else {
+            FIELD
+        };
+        painter.rect_filled(rect, Rounding::ZERO, bg);
+        let text_col = if enabled { FG } else { MUTED };
+        let galley = painter.layout_no_wrap(
+            selected.clone(),
+            egui::FontId::proportional(13.0),
+            text_col,
+        );
+        painter.galley(
+            Pos2::new(rect.min.x + 10.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_col,
+        );
+
+        let ax = rect.max.x - 14.0;
+        let ay = rect.center().y;
+        let arrow_col = if enabled { ACC } else { MUTED };
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(ax - 4.0, ay - 2.0),
+                Pos2::new(ax + 4.0, ay - 2.0),
+                Pos2::new(ax, ay + 3.0),
+            ],
+            arrow_col,
+            Stroke::NONE,
+        ));
+    }
+
+    if enabled && is_open {
+        let area_resp = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(rect.min.x, rect.max.y))
+            .show(ui.ctx(), |ui| {
+                Frame::none()
+                    .fill(FIELD)
+                    .stroke(Stroke::new(1.0_f32, ACC))
+                    .inner_margin(Margin::same(2.0))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 4.0);
+                        ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for opt in options {
+                                let is_sel = opt == selected;
+                                let (item_rect, item_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 26.0),
+                                    Sense::click(),
+                                );
+                                if ui.is_rect_visible(item_rect) {
+                                    let bg = if is_sel {
+                                        ACC
+                                    } else if item_resp.hovered() {
+                                        mix(FIELD, ACC, 0.25)
+                                    } else {
+                                        FIELD
+                                    };
+                                    let fg = if is_sel { DARK_FG } else { FG };
+                                    ui.painter().rect_filled(item_rect, Rounding::ZERO, bg);
+                                    let g = ui.painter().layout_no_wrap(
+                                        opt.clone(),
+                                        egui::FontId::proportional(13.0),
+                                        fg,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(
+                                            item_rect.min.x + 8.0,
+                                            item_rect.center().y - g.size().y / 2.0,
+                                        ),
+                                        g,
+                                        fg,
+                                    );
+                                }
+                                if item_resp.clicked() {
+                                    if selected != opt {
+                                        *selected = opt.clone();
+                                        changed = true;
+                                    }
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
+                    });
+            });
+        if ui.input(|i| i.pointer.any_click())
+            && !resp.hovered()
+            && !area_resp.response.hovered()
+        {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+
+    changed
+}
+
+fn draw_flat_checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    text_col: Color32,
+    size: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+        if ui.is_rect_visible(box_rect) {
+            ui.painter().rect_filled(box_rect, Rounding::ZERO, FIELD);
+            if *checked {
+                let inner = box_rect.shrink(3.0);
+                ui.painter().rect_filled(inner, Rounding::ZERO, ACC);
+            }
+        }
+        let lbl_resp = ui.add(
+            egui::Label::new(RichText::new(label).size(size).color(text_col)).sense(Sense::click()),
+        );
+        if box_resp.clicked() || lbl_resp.clicked() {
+            *checked = !*checked;
+            changed = true;
+        }
+    });
+    changed
+}
+
+pub struct SklApp {
+    paths: Paths,
+    cfg: Config,
+    lang: Lang,
+    total_ram: u64,
+    max_ram: u32,
+
+    nick: String,
+    loader: Loader,
+    snap: bool,
+    selected_mc: String,
+    selected_lver: String,
+
+    manifest: Vec<VersionEntry>,
+    known_ids: HashSet<String>,
+    forge: HashMap<String, Vec<String>>,
+    forge_rec: HashMap<String, String>,
+    fabric_games: HashSet<String>,
+    fabric_loaders: Vec<String>,
+    of: HashMap<String, Vec<OptiFineEntry>>,
+
+    mc_versions: Vec<String>,
+    lver_options: Vec<String>,
+    is_installed: bool,
+
+    busy: bool,
+    dl_only: bool,
+    progress_done: u64,
+    progress_total: u64,
+    status_text: String,
+    log_visible: bool,
+    logs: Vec<String>,
+
+    show_settings: bool,
+    show_lang_modal: bool,
+    alert_msg: Option<String>,
+
+    tx: Sender<UiEvent>,
+    rx: Receiver<UiEvent>,
+    last_refresh: Instant,
+    last_frame: Instant,
+    particles: Vec<Particle>,
+    last_canvas_size: Vec2,
+    rng: Rng,
+    logo_tex: Option<egui::TextureHandle>,
+    last_card_h: f32,
+}
+
+impl SklApp {
+    pub fn new(ctx: &egui::Context) -> Self {
+        setup_fonts(ctx);
+        setup_style(ctx);
+
+        let paths = Paths::init();
+        let mut cfg = Config::load(&paths.config);
+        let (lang, ask_lang) = initial_lang(&cfg, &paths.root);
+        let total_ram = total_ram_mb();
+        let max_ram = (((total_ram * 3 / 4) / 128) * 128).clamp(2048, 32768) as u32;
+        cfg.ram = cfg.ram.clamp(512, max_ram);
+
+        let logo_tex = image::load_from_memory(LOGO_BYTES).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("skl_logo", color_img, egui::TextureOptions::LINEAR)
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let app = Self {
+            paths,
+            nick: cfg.nick.clone(),
+            loader: Loader::from_str(&cfg.loader),
+            snap: cfg.snap,
+            selected_mc: cfg.version.clone(),
+            selected_lver: String::new(),
+            cfg,
+            lang,
+            total_ram,
+            max_ram,
+            manifest: Vec::new(),
+            known_ids: HashSet::new(),
+            forge: HashMap::new(),
+            forge_rec: HashMap::new(),
+            fabric_games: HashSet::new(),
+            fabric_loaders: Vec::new(),
+            of: HashMap::new(),
+            mc_versions: Vec::new(),
+            lver_options: Vec::new(),
+            is_installed: false,
+            busy: false,
+            dl_only: false,
+            progress_done: 0,
+            progress_total: 1,
+            status_text: i18n::strings(lang).loading.to_string(),
+            log_visible: false,
+            logs: Vec::new(),
+            show_settings: false,
+            show_lang_modal: ask_lang,
+            alert_msg: None,
+            tx,
+            rx,
+            last_refresh: Instant::now(),
+            last_frame: Instant::now(),
+            particles: Vec::new(),
+            last_canvas_size: Vec2::ZERO,
+            rng: Rng::new(),
+            logo_tex,
+            last_card_h: 490.0,
+        };
+
+        app.load_data_async(ctx);
+        app
+    }
+
+    fn save_cfg(&mut self) {
+        self.cfg.lang = Some(self.lang.as_str().to_string());
+        self.cfg.nick = self.nick.clone();
+        self.cfg.loader = self.loader.as_str().to_string();
+        self.cfg.snap = self.snap;
+        self.cfg.version = self.selected_mc.clone();
+        self.cfg.save(&self.paths.config);
+    }
+
+    fn change_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+        self.save_cfg();
+        if self.manifest.is_empty() && !self.busy {
+            self.status_text = i18n::strings(lang).loading.to_string();
+        }
+    }
+
+    fn load_data_async(&self, ctx: &egui::Context) {
+        let rep = Reporter::new(self.tx.clone(), ctx.clone());
+        let paths = self.paths.clone();
+        let lang = self.lang;
+
+        {
+            let rep = rep.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = fetch_manifest(&paths, &rep) {
+                    rep.log(i18n::tr_data_err(lang, &e));
+                }
+            });
+        }
+        {
+            let rep = rep.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = fetch_forge(&rep) {
+                    rep.log(i18n::tr_data_err(lang, &e));
+                }
+            });
+        }
+        {
+            let rep = rep.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = fetch_fabric(&rep) {
+                    rep.log(i18n::tr_data_err(lang, &e));
+                }
+            });
+        }
+        {
+            let rep = rep.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = fetch_optifine(&rep) {
+                    rep.log(i18n::tr_data_err(lang, &e));
+                }
+            });
+        }
+    }
+
+    fn refresh_versions(&mut self) {
+        if self.manifest.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self
+            .manifest
+            .iter()
+            .filter(|v| v.vtype == "release" || self.snap)
+            .filter(|v| match self.loader {
+                Loader::Vanilla => true,
+                Loader::Forge => self.forge.contains_key(&v.id),
+                Loader::Fabric => self.fabric_games.contains(&v.id),
+                Loader::OptiFine => self.of.contains_key(&v.id),
+            })
+            .map(|v| v.id.clone())
+            .collect();
+
+        let cur = if !self.selected_mc.is_empty() {
+            self.selected_mc.clone()
+        } else {
+            self.cfg.version.clone()
+        };
+
+        self.mc_versions = ids;
+        if self.mc_versions.iter().any(|x| x == &cur) {
+            self.selected_mc = cur;
+        } else {
+            self.selected_mc = self.mc_versions.first().cloned().unwrap_or_default();
+        }
+        self.update_lvers();
+    }
+
+    fn update_lvers(&mut self) {
+        let mc = &self.selected_mc;
+        let mut vals: Vec<String> = Vec::new();
+        let mut star: Option<String> = None;
+
+        match self.loader {
+            Loader::Vanilla => {}
+            Loader::Forge => {
+                if let Some(list) = self.forge.get(mc) {
+                    vals = list
+                        .iter()
+                        .rev()
+                        .map(|f| f.split_once('-').map(|x| x.1).unwrap_or(f).to_string())
+                        .collect();
+                    if let Some(rec) = self.forge_rec.get(mc) {
+                        let prefix = format!("{}-", rec);
+                        star = vals
+                            .iter()
+                            .find(|v| *v == rec || v.starts_with(&prefix))
+                            .cloned();
+                    }
+                }
+            }
+            Loader::Fabric => {
+                vals = self.fabric_loaders.clone();
+                star = vals.first().cloned();
+            }
+            Loader::OptiFine => {
+                if let Some(entries) = self.of.get(mc) {
+                    vals = entries
+                        .iter()
+                        .map(|e| format!("{}_{}", e.opt_type, e.patch))
+                        .collect();
+                    star = entries
+                        .iter()
+                        .zip(vals.iter())
+                        .find(|(e, _)| !e.patch.contains("pre"))
+                        .map(|(_, v)| v.clone());
+                }
+            }
+        }
+
+        if let Some(s) = star {
+            let mut ordered = vec![s.clone()];
+            ordered.extend(vals.into_iter().filter(|v| v != &s));
+            vals = ordered;
+        }
+
+        self.lver_options = vals;
+        self.selected_lver = self.lver_options.first().cloned().unwrap_or_default();
+        self.update_installed();
+    }
+
+    fn update_installed(&mut self) {
+        self.is_installed = version_installed(
+            &self.paths,
+            &self.selected_mc,
+            self.loader,
+            self.selected_lver.trim(),
+        );
+    }
+
+    fn instance_name(&self) -> String {
+        if self.loader == Loader::Vanilla {
+            self.selected_mc.clone()
+        } else {
+            format!("{}-{}", self.loader.as_str(), self.selected_mc)
+        }
+    }
+
+    fn open_folder(&self) {
+        let mut path = self.paths.root.clone();
+        if !self.cfg.shared_folders && !self.selected_mc.is_empty() {
+            path = self.paths.instances.join(self.instance_name());
+            for n in SHARED_DIRS {
+                let _ = fs::create_dir_all(path.join(n));
+            }
+        }
+        let _ = fs::create_dir_all(&path);
+        open_path(&path);
+    }
+
+    fn on_play(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let s = i18n::strings(self.lang);
+        let nick = self.nick.trim().to_string();
+        let re = Regex::new(r"^[A-Za-z0-9_]{3,16}$").unwrap();
+        if !re.is_match(&nick) {
+            self.alert_msg = Some(s.nick_err.to_string());
+            return;
+        }
+        if self.selected_mc.is_empty() {
+            self.alert_msg = Some(s.vers_wait.to_string());
+            return;
+        }
+        let lver = self.selected_lver.trim().to_string();
+        if self.loader != Loader::Vanilla && lver.is_empty() {
+            self.alert_msg = Some(s.no_lver.to_string());
+            return;
+        }
+        let Some(manifest_entry) = self
+            .manifest
+            .iter()
+            .find(|v| v.id == self.selected_mc)
+            .cloned()
+        else {
+            self.alert_msg = Some(s.vers_wait.to_string());
+            return;
+        };
+
+        let optifine_entry = if self.loader == Loader::OptiFine {
+            self.of
+                .get(&self.selected_mc)
+                .and_then(|lst| {
+                    lst.iter()
+                        .find(|e| format!("{}_{}", e.opt_type, e.patch) == lver)
+                })
+                .cloned()
+        } else {
+            None
+        };
+
+        self.save_cfg();
+        self.update_installed();
+        let download_only = !self.is_installed;
+        self.dl_only = download_only;
+        self.busy = true;
+
+        let params = LaunchParams {
+            paths: self.paths.clone(),
+            nick,
+            mc: self.selected_mc.clone(),
+            loader: self.loader,
+            lver,
+            ram: self.cfg.ram,
+            inst: self.instance_name(),
+            hide_on_launch: self.cfg.close_on_launch,
+            shared_folders: self.cfg.shared_folders,
+            download_only,
+            lang: self.lang,
+            manifest_entry,
+            optifine_entry,
+        };
+        let rep = Reporter::new(self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || launch_game(params, rep));
+    }
+
+    fn process_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                UiEvent::Status(t) => self.status_text = t,
+                UiEvent::Log(line) => {
+                    self.logs.push(line);
+                    if self.logs.len() > 2000 {
+                        let excess = self.logs.len() - 2000;
+                        self.logs.drain(0..excess);
+                    }
+                }
+                UiEvent::Progress(d, t) => {
+                    self.progress_done = d;
+                    self.progress_total = t.max(1);
+                }
+                UiEvent::ManifestLoaded(versions) => {
+                    let new_vers: Vec<String> = versions
+                        .iter()
+                        .filter(|v| !self.known_ids.contains(&v.id))
+                        .map(|v| v.id.clone())
+                        .collect();
+                    if !self.known_ids.is_empty() && !new_vers.is_empty() {
+                        let preview = new_vers
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.logs
+                            .push(format!("{}{}", i18n::strings(self.lang).newver, preview));
+                    }
+                    self.known_ids = versions.iter().map(|v| v.id.clone()).collect();
+                    self.manifest = versions;
+                    self.refresh_versions();
+                    if !self.busy {
+                        self.status_text = i18n::strings(self.lang).ready.to_string();
+                    }
+                }
+                UiEvent::ForgeLoaded(map, rec) => {
+                    self.forge = map;
+                    self.forge_rec = rec;
+                    self.refresh_versions();
+                }
+                UiEvent::FabricLoaded(games, loaders) => {
+                    self.fabric_games = games;
+                    self.fabric_loaders = loaders;
+                    self.refresh_versions();
+                }
+                UiEvent::OptiFineLoaded(map) => {
+                    self.of = map;
+                    self.refresh_versions();
+                }
+                UiEvent::HideWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                UiEvent::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                UiEvent::Finished => {
+                    self.busy = false;
+                    self.dl_only = false;
+                    self.progress_done = 0;
+                    self.progress_total = 1;
+                    self.update_installed();
+                }
+            }
+        }
+    }
+
+    fn spawn_particle(&mut self, w: f32, h: f32, anywhere: bool) -> Particle {
+        let d = self.rng.next_f32();
+        let size = (6.0 + d * 28.0).floor();
+        let x = self.rng.range(0.0, w);
+        let y = if anywhere { self.rng.range(0.0, h) } else { h };
+        let color = mix(BG, ACC, 0.04 + 0.15 * d);
+        Particle {
+            x,
+            y,
+            size,
+            speed: 0.25 + d * 0.9,
+            dx: self.rng.range(-0.25, 0.25),
+            color,
+        }
+    }
+
+    fn update_and_draw_particles(&mut self, ui: &egui::Ui, rect: Rect) {
+        if !self.cfg.anim {
+            self.particles.clear();
+            return;
+        }
+        let w = rect.width();
+        let h = rect.height();
+        if w < 100.0 || h < 100.0 {
+            return;
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        let step = dt * 30.0;
+
+        if self.last_canvas_size.x > 0.0
+            && (self.last_canvas_size.x - w).abs() > 1.0
+            && (self.last_canvas_size.y - h).abs() > 1.0
+        {
+            let sx = w / self.last_canvas_size.x;
+            let sy = h / self.last_canvas_size.y;
+            for p in &mut self.particles {
+                p.x *= sx;
+                p.y *= sy;
+            }
+        }
+        self.last_canvas_size = Vec2::new(w, h);
+
+        let target = ((38.0 * (w * h) / (820.0 * 720.0)).round() as usize).clamp(20, 140);
+        while self.particles.len() < target {
+            let p = self.spawn_particle(w, h, true);
+            self.particles.push(p);
+        }
+        while self.particles.len() > target {
+            self.particles.pop();
+        }
+
+        let painter = ui.painter_at(rect);
+        for p in &mut self.particles {
+            p.x += p.dx * step;
+            p.y -= p.speed * step;
+            if p.y + p.size < 0.0 || p.x + p.size < -10.0 || p.x > w + 10.0 {
+                p.x = self.rng.range(0.0, w);
+                p.y = h;
+            }
+            let r = Rect::from_min_size(
+                Pos2::new(rect.min.x + p.x, rect.min.y + p.y),
+                Vec2::splat(p.size),
+            );
+            painter.rect_filled(r, Rounding::ZERO, p.color);
+        }
+    }
+
+    fn draw_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let s = i18n::strings(self.lang);
+        let mut open = self.show_settings;
+        egui::Window::new(s.settings)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(420.0, 410.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, FIELD))
+                    .inner_margin(Margin::same(24.0))
+                    .rounding(Rounding::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.label(RichText::new(s.settings).size(18.0).strong().color(FG));
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(s.ram).size(10.0).strong().color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(i18n::tr_ramfmt(self.lang, self.cfg.ram))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(ACC),
+                            );
+                        });
+                    });
+
+                    if draw_custom_slider(ui, &mut self.cfg.ram, 512, self.max_ram, 128) {
+                        self.save_cfg();
+                    }
+
+                    ui.label(
+                        RichText::new(i18n::tr_raminfo(self.lang, self.total_ram))
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(14.0);
+
+                    if draw_flat_checkbox(ui, &mut self.cfg.close_on_launch, s.hide, FG, 12.5) {
+                        self.save_cfg();
+                    }
+                    ui.add_space(4.0);
+                    if draw_flat_checkbox(ui, &mut self.cfg.anim, s.anim, FG, 12.5) {
+                        self.save_cfg();
+                    }
+                    ui.add_space(4.0);
+                    if draw_flat_checkbox(ui, &mut self.cfg.shared_folders, s.shared, FG, 12.5) {
+                        self.save_cfg();
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(s.language).size(10.0).strong().color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for (code, label) in [(Lang::En, "English"), (Lang::Ru, "Русский")] {
+                                let cur = self.lang == code;
+                                let bg = if cur { ACC } else { FIELD };
+                                let hover = if cur { ACC2 } else { mix(FIELD, ACC, 0.25) };
+                                let fg = if cur { DARK_FG } else { FG };
+                                if draw_flat_button(ui, label, 12.0, true, bg, hover, fg, 86.0, 28.0)
+                                    .clicked()
+                                {
+                                    self.change_lang(code);
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(18.0);
+                    let w = ui.available_width();
+                    if draw_flat_button(ui, s.done, 13.0, true, ACC, ACC2, DARK_FG, w, 34.0)
+                        .clicked()
+                    {
+                        self.show_settings = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_settings = false;
+        }
+    }
+
+    fn draw_lang_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_lang_modal {
+            return;
+        }
+        egui::Window::new("Language / Язык")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(320.0, 180.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, FIELD))
+                    .inner_margin(Margin::same(24.0))
+                    .rounding(Rounding::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Choose your language\nВыберите язык")
+                            .size(14.0)
+                            .strong()
+                            .color(FG),
+                    );
+                    ui.add_space(16.0);
+                    for (code, name) in [(Lang::En, "English"), (Lang::Ru, "Русский")] {
+                        if draw_flat_button(ui, name, 13.0, true, ACC, ACC2, DARK_FG, 220.0, 34.0)
+                            .clicked()
+                        {
+                            self.change_lang(code);
+                            self.show_lang_modal = false;
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+    }
+
+    fn draw_alert_modal(&mut self, ctx: &egui::Context) {
+        let Some(msg) = self.alert_msg.clone() else {
+            return;
+        };
+        egui::Window::new(APP_NAME)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(340.0, 120.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, ACC))
+                    .inner_margin(Margin::same(20.0))
+                    .rounding(Rounding::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(msg).color(FG).size(13.0));
+                    ui.add_space(16.0);
+                    if draw_flat_button(ui, "OK", 13.0, true, ACC, ACC2, DARK_FG, 100.0, 30.0)
+                        .clicked()
+                    {
+                        self.alert_msg = None;
+                    }
+                });
+            });
+    }
+
+    pub fn update(&mut self, ctx: &egui::Context) {
+        self.process_events(ctx);
+
+        if self.last_refresh.elapsed() >= Duration::from_secs(300) {
+            self.last_refresh = Instant::now();
+            let rep = Reporter::new(self.tx.clone(), ctx.clone());
+            let paths = self.paths.clone();
+            let lang = self.lang;
+            std::thread::spawn(move || {
+                if let Err(e) = fetch_manifest(&paths, &rep) {
+                    rep.log(i18n::tr_data_err(lang, &e));
+                }
+            });
+        }
+
+        if self.cfg.anim {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
+        let s = i18n::strings(self.lang);
+
+        egui::CentralPanel::default()
+            .frame(Frame::central_panel(&ctx.style()).fill(BG).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                let panel_rect = ui.max_rect();
+                self.update_and_draw_particles(ui, panel_rect);
+
+                let w = panel_rect.width();
+                let h = panel_rect.height();
+                let fs = (w / 20.0).clamp(22.0, 44.0);
+                let hy = 20.0 + fs * 1.1;
+                let hdr = hy + fs * 1.0;
+
+                // Кнопка настроек в правом верхнем углу
+                let gear_rect = Rect::from_min_size(
+                    Pos2::new(panel_rect.max.x - 52.0, panel_rect.min.y + 12.0),
+                    Vec2::splat(36.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(gear_rect), |ui| {
+                    let gear_resp = ui.add(
+                        egui::Label::new(RichText::new("⚙").size(22.0).color(MUTED))
+                            .sense(Sense::click()),
+                    );
+                    if gear_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if gear_resp.clicked() {
+                        self.show_settings = true;
+                    }
+                });
+
+                // Заголовок строго по центру
+                let logo_sz = fs * 1.25;
+                let skl_font = egui::FontId::new(fs, FontFamily::Proportional);
+                let skl_galley = ui.painter().layout_no_wrap("SKL".to_string(), skl_font, ACC);
+                let lnch_font = egui::FontId::proportional(fs);
+                let lnch_galley = ui.painter().layout_no_wrap(" LAUNCHER".to_string(), lnch_font, FG);
+                let total_hdr_w = logo_sz + 14.0 + skl_galley.size().x + lnch_galley.size().x;
+                let x0 = panel_rect.min.x + (w - total_hdr_w) / 2.0;
+                if let Some(tex) = &self.logo_tex {
+                    let img_rect = Rect::from_min_size(
+                        Pos2::new(x0, panel_rect.min.y + hy - logo_sz / 2.0),
+                        Vec2::splat(logo_sz),
+                    );
+                    ui.painter().image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let x1 = x0 + logo_sz + 14.0;
+                ui.painter().galley(
+                    Pos2::new(x1, panel_rect.min.y + hy - skl_galley.size().y / 2.0),
+                    skl_galley.clone(),
+                    ACC,
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        x1 + skl_galley.size().x,
+                        panel_rect.min.y + hy - lnch_galley.size().y / 2.0,
+                    ),
+                    lnch_galley,
+                    FG,
+                );
+
+                // Карточка строго по центру (по X и Y)
+                let cw = (w - 60.0).clamp(380.0, 580.0);
+                let card_y = hdr + ((h - hdr - self.last_card_h) / 2.0 - 10.0).max(0.0);
+                let card_x = (w - cw) / 2.0;
+                let card_rect = Rect::from_min_size(
+                    Pos2::new(panel_rect.min.x + card_x, panel_rect.min.y + card_y),
+                    Vec2::new(cw, h - card_y),
+                );
+
+                let card_resp = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                    Frame::none()
+                        .fill(CARD)
+                        .inner_margin(Margin::symmetric(28.0, 24.0))
+                        .rounding(Rounding::ZERO)
+                        .show(ui, |ui| {
+                            ui.set_width(cw - 56.0);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                // НИК
+                                ui.label(RichText::new(s.nick).size(10.0).strong().color(MUTED));
+                                ui.add_space(4.0);
+                                let nick_frame = Frame::none()
+                                    .fill(FIELD)
+                                    .inner_margin(Margin::symmetric(10.0, 8.0));
+                                nick_frame.show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.nick)
+                                            .desired_width(ui.available_width())
+                                            .frame(false)
+                                            .font(egui::FontId::proportional(14.0))
+                                            .text_color(FG),
+                                    );
+                                });
+
+                                ui.add_space(14.0);
+
+                                // Сегментированный переключатель загрузчика
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let avail = ui.available_width();
+                                    let btn_w = (avail - 6.0) / 4.0;
+                                    for loader in Loader::ALL {
+                                        let sel = self.loader == loader;
+                                        let bg = if sel { ACC } else { FIELD };
+                                        let hover = if sel { ACC2 } else { mix(FIELD, ACC, 0.15) };
+                                        let fg = if sel { DARK_FG } else { MUTED };
+                                        if draw_flat_button(
+                                            ui,
+                                            loader.as_str(),
+                                            12.5,
+                                            true,
+                                            bg,
+                                            hover,
+                                            fg,
+                                            btn_w,
+                                            34.0,
+                                        )
+                                        .clicked()
+                                            && !self.busy
+                                        {
+                                            self.loader = loader;
+                                            self.refresh_versions();
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(14.0);
+
+                                // ВЕРСИЯ MINECRAFT
+                                ui.label(RichText::new(s.mcver).size(10.0).strong().color(MUTED));
+                                ui.add_space(4.0);
+                                if draw_flat_combo(
+                                    ui,
+                                    "mc_ver_combo",
+                                    &mut self.selected_mc,
+                                    &self.mc_versions,
+                                    true,
+                                ) {
+                                    self.update_lvers();
+                                }
+
+                                ui.add_space(6.0);
+                                if draw_flat_checkbox(ui, &mut self.snap, s.snaps, MUTED, 11.5) {
+                                    self.refresh_versions();
+                                }
+
+                                ui.add_space(10.0);
+
+                                // ВЕРСИЯ ЗАГРУЗЧИКА
+                                ui.label(RichText::new(s.lver).size(10.0).strong().color(MUTED));
+                                ui.add_space(4.0);
+                                if draw_flat_combo(
+                                    ui,
+                                    "lver_combo",
+                                    &mut self.selected_lver,
+                                    &self.lver_options,
+                                    self.loader != Loader::Vanilla,
+                                ) {
+                                    self.update_installed();
+                                }
+
+                                ui.add_space(16.0);
+
+                                // Кнопка ИГРАТЬ / СКАЧАТЬ
+                                let play_text = if self.busy {
+                                    if self.dl_only {
+                                        s.downloading
+                                    } else {
+                                        s.starting
+                                    }
+                                } else if self.is_installed {
+                                    s.play
+                                } else {
+                                    s.download
+                                };
+                                let play_bg = if self.busy { BUSY_BG } else { ACC };
+                                let play_hover = if self.busy { BUSY_BG } else { ACC2 };
+                                let play_fg = if self.busy { MUTED } else { DARK_FG };
+                                let full_w = ui.available_width();
+                                if draw_flat_button(
+                                    ui, play_text, 18.0, true, play_bg, play_hover, play_fg,
+                                    full_w, 48.0,
+                                )
+                                .clicked()
+                                {
+                                    self.on_play(ctx);
+                                }
+
+                                ui.add_space(8.0);
+
+                                // Кнопка Открыть папку игры
+                                let folder_label = if IS_WIN {
+                                    format!("📁  {}", s.openfolder)
+                                } else {
+                                    s.openfolder.to_string()
+                                };
+                                if draw_flat_button(
+                                    ui,
+                                    &folder_label,
+                                    12.5,
+                                    false,
+                                    FIELD,
+                                    mix(FIELD, ACC, 0.25),
+                                    FG,
+                                    full_w,
+                                    34.0,
+                                )
+                                .clicked()
+                                {
+                                    self.open_folder();
+                                }
+
+                                ui.add_space(10.0);
+
+                                // Плоский прямоугольный прогрессбар 6 px
+                                let frac = if self.progress_total > 0 {
+                                    (self.progress_done as f32 / self.progress_total as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let (bar_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(full_w, 6.0),
+                                    Sense::hover(),
+                                );
+                                if ui.is_rect_visible(bar_rect) {
+                                    ui.painter().rect_filled(bar_rect, Rounding::ZERO, FIELD);
+                                    if frac > 0.0 {
+                                        let fill_rect = Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(bar_rect.width() * frac, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(fill_rect, Rounding::ZERO, ACC);
+                                    }
+                                }
+
+                                ui.add_space(6.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(&self.status_text).size(11.5).color(MUTED),
+                                    );
+                                    ui.add_space(2.0);
+                                    let toggle_txt = if self.log_visible {
+                                        s.hidelog
+                                    } else {
+                                        s.showlog
+                                    };
+                                    let log_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(toggle_txt).size(10.5).color(MUTED),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if log_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if log_resp.clicked() {
+                                        self.log_visible = !self.log_visible;
+                                    }
+                                });
+
+                                if self.log_visible {
+                                    ui.add_space(6.0);
+                                    Frame::none()
+                                        .fill(LOG_BG)
+                                        .inner_margin(Margin::same(8.0))
+                                        .rounding(Rounding::ZERO)
+                                        .show(ui, |ui| {
+                                            ScrollArea::vertical()
+                                                .max_height(110.0)
+                                                .stick_to_bottom(true)
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    for line in &self.logs {
+                                                        ui.label(
+                                                            RichText::new(line)
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .color(MUTED),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                }
+                            });
+                        });
+                });
+                self.last_card_h = card_resp.response.rect.height();
+            });
+
+        self.draw_settings_modal(ctx);
+        self.draw_lang_modal(ctx);
+        self.draw_alert_modal(ctx);
+    }
+}
+
+pub fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(LOGO_BYTES).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some((img.into_raw(), width, height))
+}
