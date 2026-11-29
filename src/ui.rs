@@ -1,8 +1,8 @@
 use crate::config::{initial_lang, open_path, total_ram_mb, Config, Paths, APP_NAME, IS_WIN, SHARED_DIRS};
 use crate::i18n::{self, Lang};
 use crate::minecraft::{
-    fetch_fabric, fetch_forge, fetch_manifest, fetch_optifine, launch_game, version_installed,
-    LaunchParams, Loader,
+    fetch_fabric, fetch_forge, fetch_manifest, fetch_optifine, installed_mc_versions,
+    launch_game, version_installed, LaunchParams, Loader,
 };
 use crate::net::{OptiFineEntry, Reporter, UiEvent, VersionEntry};
 use egui::{
@@ -237,6 +237,7 @@ fn draw_flat_combo(
     id_salt: &str,
     selected: &mut String,
     options: &[String],
+    installed: &HashSet<String>,
     enabled: bool,
 ) -> bool {
     let mut changed = false;
@@ -302,6 +303,7 @@ fn draw_flat_combo(
                         ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                             for opt in options {
                                 let is_sel = opt == selected;
+                                let is_inst = installed.contains(opt);
                                 let (item_rect, item_resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 26.0),
                                     Sense::click(),
@@ -310,11 +312,23 @@ fn draw_flat_combo(
                                     let bg = if is_sel {
                                         ACC
                                     } else if item_resp.hovered() {
-                                        mix(FIELD, ACC, 0.25)
+                                        if is_inst {
+                                            mix(CARD, ACC, 0.18)
+                                        } else {
+                                            mix(FIELD, ACC, 0.25)
+                                        }
+                                    } else if is_inst {
+                                        CARD
                                     } else {
                                         FIELD
                                     };
-                                    let fg = if is_sel { DARK_FG } else { FG };
+                                    let fg = if is_sel {
+                                        DARK_FG
+                                    } else if is_inst {
+                                        mix(FG, CARD, 0.45)
+                                    } else {
+                                        FG
+                                    };
                                     ui.painter().rect_filled(item_rect, Rounding::ZERO, bg);
                                     let g = ui.painter().layout_no_wrap(
                                         opt.clone(),
@@ -403,6 +417,8 @@ pub struct SklApp {
 
     mc_versions: Vec<String>,
     lver_options: Vec<String>,
+    installed_mc: HashSet<String>,
+    installed_lver: HashSet<String>,
     is_installed: bool,
 
     busy: bool,
@@ -468,6 +484,8 @@ impl SklApp {
             of: HashMap::new(),
             mc_versions: Vec::new(),
             lver_options: Vec::new(),
+            installed_mc: HashSet::new(),
+            installed_lver: HashSet::new(),
             is_installed: false,
             busy: false,
             dl_only: false,
@@ -636,6 +654,13 @@ impl SklApp {
     }
 
     fn update_installed(&mut self) {
+        self.installed_mc = installed_mc_versions(&self.paths);
+        self.installed_lver = self
+            .lver_options
+            .iter()
+            .filter(|v| version_installed(&self.paths, &self.selected_mc, self.loader, v.trim()))
+            .cloned()
+            .collect();
         self.is_installed = version_installed(
             &self.paths,
             &self.selected_mc,
@@ -1190,6 +1215,7 @@ impl SklApp {
                                     "mc_ver_combo",
                                     &mut self.selected_mc,
                                     &self.mc_versions,
+                                    &self.installed_mc,
                                     true,
                                 ) {
                                     self.update_lvers();
@@ -1210,6 +1236,7 @@ impl SklApp {
                                     "lver_combo",
                                     &mut self.selected_lver,
                                     &self.lver_options,
+                                    &self.installed_lver,
                                     self.loader != Loader::Vanilla,
                                 ) {
                                     self.update_installed();

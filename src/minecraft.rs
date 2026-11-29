@@ -280,6 +280,25 @@ pub fn forge_installed(versions_dir: &Path, fver: &str) -> Option<String> {
     None
 }
 
+pub fn installed_mc_versions(paths: &Paths) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(entries) = fs::read_dir(&paths.versions) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.path().join(format!("{}.json", name)).exists()
+            && entry.path().join(format!("{}.jar", name)).exists()
+        {
+            out.insert(name);
+        }
+    }
+    out
+}
+
 pub fn version_installed(paths: &Paths, mc: &str, loader: Loader, lver: &str) -> bool {
     if mc.is_empty() {
         return false;

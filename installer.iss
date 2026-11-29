@@ -1,6 +1,6 @@
 ﻿; Скрипт установщика SKL Launcher (Inno Setup 6)
 #define MyAppName "SKL Launcher"
-#define MyAppVersion "1.0"
+#define MyAppVersion "1.0.0"
 #define MyAppExe "SKL Launcher.exe"
 
 [Setup]
