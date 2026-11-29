@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use sysinfo::System;
 
 pub const APP_NAME: &str = "SKL Launcher";
-pub const APP_VER: &str = "1.0.1";
+pub const APP_VER: &str = "1.0.2";
 pub const SHARED_DIRS: &[&str] = &["mods", "resourcepacks", "shaderpacks"];
 
 #[cfg(target_os = "windows")]

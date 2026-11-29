@@ -442,7 +442,9 @@ pub struct SklApp {
     last_frame: Instant,
     particles: Vec<Particle>,
     last_canvas_size: Vec2,
+    target_particles: usize,
     rng: Rng,
+    particle_frame: u32,
     logo_tex: Option<egui::TextureHandle>,
     last_card_h: f32,
 }
@@ -507,7 +509,9 @@ impl SklApp {
             last_frame: Instant::now(),
             particles: Vec::new(),
             last_canvas_size: Vec2::ZERO,
+            target_particles: 0,
             rng: Rng::new(),
+            particle_frame: 0,
             logo_tex,
             last_card_h: 490.0,
         };
@@ -861,43 +865,65 @@ impl SklApp {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
-        let step = dt * 30.0;
+        // Use actual delta time for consistent speed regardless of frame rate
+        let step = dt * 60.0;
 
-        if self.last_canvas_size.x > 0.0
-            && (self.last_canvas_size.x - w).abs() > 1.0
-            && (self.last_canvas_size.y - h).abs() > 1.0
-        {
+        // Frame skipping for idle animation: only update every 3rd frame when not busy
+        // This reduces effective animation FPS from 5 to ~1.7, saving significant CPU
+        self.particle_frame = self.particle_frame.wrapping_add(1);
+        let update_particles = self.busy || (self.particle_frame % 3 == 0);
+
+        // Only recalculate target particle count on resize
+        let size_changed = (self.last_canvas_size.x - w).abs() > 1.0
+            || (self.last_canvas_size.y - h).abs() > 1.0;
+
+        if size_changed && self.last_canvas_size.x > 0.0 {
             let sx = w / self.last_canvas_size.x;
             let sy = h / self.last_canvas_size.y;
             for p in &mut self.particles {
                 p.x *= sx;
                 p.y *= sy;
             }
+            self.target_particles = ((38.0 * (w * h) / (820.0 * 720.0)).round() as usize).clamp(10, 60);
+        } else if self.target_particles == 0 {
+            // First frame
+            self.target_particles = ((38.0 * (w * h) / (820.0 * 720.0)).round() as usize).clamp(10, 60);
         }
         self.last_canvas_size = Vec2::new(w, h);
 
-        let target = ((38.0 * (w * h) / (820.0 * 720.0)).round() as usize).clamp(20, 140);
-        while self.particles.len() < target {
+        // Adjust particle count only when target changes
+        while self.particles.len() < self.target_particles {
             let p = self.spawn_particle(w, h, true);
             self.particles.push(p);
         }
-        while self.particles.len() > target {
+        while self.particles.len() > self.target_particles {
             self.particles.pop();
         }
 
         let painter = ui.painter_at(rect);
-        for p in &mut self.particles {
-            p.x += p.dx * step;
-            p.y -= p.speed * step;
-            if p.y + p.size < 0.0 || p.x + p.size < -10.0 || p.x > w + 10.0 {
-                p.x = self.rng.range(0.0, w);
-                p.y = h;
+        if update_particles {
+            for p in &mut self.particles {
+                p.x += p.dx * step;
+                p.y -= p.speed * step;
+                if p.y + p.size < 0.0 || p.x + p.size < -10.0 || p.x > w + 10.0 {
+                    p.x = self.rng.range(0.0, w);
+                    p.y = h;
+                }
+                let r = Rect::from_min_size(
+                    Pos2::new(rect.min.x + p.x, rect.min.y + p.y),
+                    Vec2::splat(p.size),
+                );
+                painter.rect_filled(r, Rounding::ZERO, p.color);
             }
-            let r = Rect::from_min_size(
-                Pos2::new(rect.min.x + p.x, rect.min.y + p.y),
-                Vec2::splat(p.size),
-            );
-            painter.rect_filled(r, Rounding::ZERO, p.color);
+        } else {
+            // Just draw particles at current positions without updating
+            for p in &self.particles {
+                let r = Rect::from_min_size(
+                    Pos2::new(rect.min.x + p.x, rect.min.y + p.y),
+                    Vec2::splat(p.size),
+                );
+                painter.rect_filled(r, Rounding::ZERO, p.color);
+            }
         }
     }
 
@@ -1075,13 +1101,13 @@ impl SklApp {
         }
 
         // Only request repaint when there's actual work to do:
-        // - Particles are animating: use lower 15 FPS (67ms) to save CPU
+        // - Particles are animating: use very low 5 FPS (200ms) to save CPU
         // - App is busy (downloading, launching): use 30 FPS (33ms) for smooth progress
         // - Otherwise: no repaint (0% render CPU when idle)
         let (needs_repaint, interval_ms) = if self.busy {
             (true, 33) // 30 FPS for smooth progress bars
         } else if self.cfg.anim && !self.particles.is_empty() {
-            (true, 67) // 15 FPS for idle particle animation
+            (true, 200) // 5 FPS for idle particle animation - barely visible but saves CPU
         } else {
             (false, 0)
         };
