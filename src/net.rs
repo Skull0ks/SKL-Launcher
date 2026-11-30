@@ -10,7 +10,7 @@ use std::sync::{mpsc::Sender, Mutex};
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
 
-pub const USER_AGENT: &str = "SKL-Launcher/1.0.2";
+pub const USER_AGENT: &str = "SKL-Launcher/1.0.3";
 
 #[derive(Debug, Clone)]
 pub struct VersionEntry {

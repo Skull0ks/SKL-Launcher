@@ -154,6 +154,9 @@ impl SwRenderer {
                 if c.a() == 0 {
                     continue;
                 }
+                // Simple barycentric fill for flat triangles
+                let c_u32 = ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | (c.b() as u32);
+                let has_alpha = c.a() < 255;
                 for py in min_y..max_y {
                     let y = py as f32 + 0.5;
                     let row_off = py as usize * buf_w;
@@ -163,7 +166,11 @@ impl SwRenderer {
                         let w1 = ((x2 - x) * (y0 - y) - (y2 - y) * (x0 - x)) * inv_area;
                         let w2 = 1.0 - w0 - w1;
                         if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                            blend_pixel(&mut buf[row_off + px as usize], c);
+                            if has_alpha {
+                                blend_pixel(&mut buf[row_off + px as usize], c);
+                            } else {
+                                buf[row_off + px as usize] = c_u32;
+                            }
                         }
                     }
                 }
@@ -246,6 +253,125 @@ fn mul_color(a: Color32, b: Color32) -> Color32 {
     Color32::from_rgba_premultiplied(r, g, bl, al)
 }
 
+// Fast scanline fill for flat triangles (no texture, uniform color).
+// Much faster than per-pixel barycentric for large rects/panels.
+fn fill_flat_triangle(
+    buf: &mut [u32],
+    buf_w: usize,
+    xs: [f32; 3],
+    ys: [f32; 3],
+    c: Color32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+) {
+    // Sort vertices by Y
+    let mut verts = [(xs[0], ys[0]), (xs[1], ys[1]), (xs[2], ys[2])];
+    verts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    let (x0, y0) = verts[0];
+    let (x1, y1) = verts[1];
+    let (x2, y2) = verts[2];
+
+    let y_start = min_y as f32 + 0.5;
+
+    // Determine left and right edges for the two halves
+    // Top half: y in [y0, y1) -> left: x0->x1, right: x0->x2
+    // Bottom half: y in [y1, y2] -> left: x1->x2, right: x0->x2
+    // But we need to check which is actually left/right based on X
+
+    let mut dx_left_top = 0.0;
+    let mut dx_right_top = 0.0;
+    let mut dx_left_bot = 0.0;
+    let mut dx_right_bot = 0.0;
+
+    if y1 != y0 {
+        dx_left_top = (x1 - x0) / (y1 - y0);
+    }
+    if y2 != y0 {
+        dx_right_top = (x2 - x0) / (y2 - y0);
+    }
+    if y2 != y1 {
+        dx_left_bot = (x2 - x1) / (y2 - y1);
+        dx_right_bot = (x2 - x1) / (y2 - y1);
+    }
+
+    // Determine correct left/right for top half
+    // We need to figure out which edge is left/right at y_start
+    let x_at_start_01 = if y1 != y0 { x0 + (y_start - y0) * dx_left_top } else { x0 };
+    let x_at_start_02 = if y2 != y0 { x0 + (y_start - y0) * dx_right_top } else { x0 };
+    let mut xl_top = x_at_start_01.min(x_at_start_02);
+    let mut xr_top = x_at_start_01.max(x_at_start_02);
+
+    // For bottom half
+    let y_bot_start = if y1 > y0 { y1 } else { y_start };
+    let x_at_bot_12 = if y2 != y1 { x1 + (y_bot_start - y1) * dx_left_bot } else { x1 };
+    let x_at_bot_02 = if y2 != y0 { x0 + (y_bot_start - y0) * dx_right_top } else { x0 };
+    let mut xl_bot = x_at_bot_12.min(x_at_bot_02);
+    let mut xr_bot = x_at_bot_12.max(x_at_bot_02);
+
+    // Determine which slopes correspond to left/right edges
+    let dxl_top = if xl_top == x_at_start_01 { dx_left_top } else { dx_right_top };
+    let dxr_top = if xr_top == x_at_start_01 { dx_left_top } else { dx_right_top };
+    let dxl_bot = if xl_bot == x_at_bot_12 { dx_left_bot } else { dx_right_bot };
+    let dxr_bot = if xr_bot == x_at_bot_12 { dx_left_bot } else { dx_right_bot };
+
+    let c_u32 = ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | (c.b() as u32);
+    let has_alpha = c.a() < 255;
+
+    // Top half
+    let y1_i = y1.ceil() as i32;
+    for py in min_y..y1_i.min(max_y) {
+        let _y = py as f32 + 0.5;
+        let px_start = xl_top.ceil() as i32;
+        let px_end = xr_top.floor() as i32;
+
+        // Clamp to valid pixel range, ensure start/end are >= 0
+        let start = px_start.max(min_x).min(max_x).max(0);
+        let end = px_end.max(min_x).min(max_x).max(0);
+        if start < end {
+            let row_off = py as usize * buf_w;
+            let start_usize = start as usize;
+            let end_usize = end as usize;
+            if has_alpha {
+                for px in start_usize..end_usize {
+                    blend_pixel(&mut buf[row_off + px], c);
+                }
+            } else {
+                buf[row_off + start_usize..row_off + end_usize].fill(c_u32);
+            }
+        }
+
+        xl_top += dxl_top;
+        xr_top += dxr_top;
+    }
+
+    // Bottom half
+    for py in y1_i..max_y {
+        let _y = py as f32 + 0.5;
+        let px_start = xl_bot.ceil() as i32;
+        let px_end = xr_bot.floor() as i32;
+
+        let start = px_start.max(min_x).min(max_x).max(0);
+        let end = px_end.max(min_x).min(max_x).max(0);
+        if start < end {
+            let row_off = py as usize * buf_w;
+            let start_usize = start as usize;
+            let end_usize = end as usize;
+            if has_alpha {
+                for px in start_usize..end_usize {
+                    blend_pixel(&mut buf[row_off + px], c);
+                }
+            } else {
+                buf[row_off + start_usize..row_off + end_usize].fill(c_u32);
+            }
+        }
+
+        xl_bot += dxl_bot;
+        xr_bot += dxr_bot;
+    }
+}
+     
 #[inline(always)]
 fn blend_pixel(dst: &mut u32, src: Color32) {
     let sa = src.a();

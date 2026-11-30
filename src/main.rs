@@ -11,7 +11,7 @@ use config::APP_NAME;
 use egui::{Color32, ViewportCommand};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sw_render::SwRenderer;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -20,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 pub(crate) enum UserEvent {
-    Repaint,
+    Repaint(Duration),
     SetWindowVisible(bool),
 }
 
@@ -40,8 +40,8 @@ impl Runner {
     fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
         let egui_ctx = egui::Context::default();
         let p = proxy.clone();
-        egui_ctx.set_request_repaint_callback(move |_info| {
-            let _ = p.send_event(UserEvent::Repaint);
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let _ = p.send_event(UserEvent::Repaint(info.delay));
         });
         Self {
             window: None,
@@ -99,15 +99,26 @@ impl ApplicationHandler<UserEvent> for Runner {
         self.surface = Some(surface);
         self.egui_state = Some(egui_state);
         self.app = Some(app);
-        let _ = self.proxy.send_event(UserEvent::Repaint);
+        let _ = self.proxy.send_event(UserEvent::Repaint(Duration::ZERO));
         window.request_redraw();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Repaint => {
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+            UserEvent::Repaint(delay) => {
+                if delay.is_zero() {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                } else {
+                    // Don't repaint immediately: egui asked for a delayed
+                    // repaint (animation etc.). Schedule it and let the event
+                    // loop sleep until then.
+                    let at = Instant::now() + delay;
+                    self.next_repaint = Some(match self.next_repaint {
+                        Some(current) => current.min(at),
+                        None => at,
+                    });
                 }
             }
             UserEvent::SetWindowVisible(visible) => {
@@ -143,7 +154,11 @@ impl ApplicationHandler<UserEvent> for Runner {
         }
 
         let resp = egui_state.on_window_event(window, &event);
-        if resp.repaint {
+        // egui-winit reports `repaint: true` for `RedrawRequested` as well.
+        // Requesting another redraw here makes the window repaint in a
+        // continuous loop and burns CPU even while the launcher is idle.
+        // Only events that carry new input need to schedule a repaint.
+        if resp.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             window.request_redraw();
         }
 
