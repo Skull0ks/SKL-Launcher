@@ -1219,7 +1219,7 @@ impl SklApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_space(ui.available_width() - 180.0);
-                            if draw_flat_button(ui, s.clear_bg, 12.0, false, FIELD, mix(FIELD, ACC, 0.25), MUTED, 180.0, 24.0).clicked() {
+                            if draw_flat_button(ui, s.clear_bg, 12.0, false, FIELD, mix(FIELD, ACC, 0.25), FG, 180.0, 24.0).clicked() {
                                 self.custom_background = None;
                                 self.bg_tex = None;
                                 self.save_cfg();
