@@ -159,6 +159,54 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+fn load_custom_bg(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    let path = std::path::Path::new(path);
+    if path.exists() {
+        if let Ok(img) = image::open(path) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            return Some(ctx.load_texture(
+                "custom_bg",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+    None
+}
+
+fn check_for_updates(current_ver: &str) -> Result<Option<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("SKL-Launcher")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get("https://api.github.com/repos/Skull0ks/SKL-Launcher/releases/latest")
+        .send()
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+
+    let release: Release = resp.json().map_err(|e| e.to_string())?;
+    let latest = release.tag_name.trim_start_matches('v');
+
+    if latest != current_ver {
+        Ok(Some(latest.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_flat_button(
     ui: &mut egui::Ui,
@@ -435,6 +483,16 @@ pub struct SklApp {
     show_lang_modal: bool,
     alert_msg: Option<String>,
 
+    // Custom background
+    custom_background: Option<String>,
+    bg_tex: Option<egui::TextureHandle>,
+
+    // Update check
+    update_available: bool,
+    latest_version: Option<String>,
+    updating: bool,
+    update_status: String,
+
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
     window_proxy: EventLoopProxy<UserEvent>,
@@ -468,7 +526,8 @@ impl SklApp {
         });
 
         let (tx, rx) = mpsc::channel();
-        let app = Self {
+        let custom_bg = cfg.custom_background.clone();
+        let mut app = Self {
             paths,
             nick: cfg.nick.clone(),
             loader: Loader::from_str(&cfg.loader),
@@ -501,6 +560,12 @@ impl SklApp {
             show_settings: false,
             show_lang_modal: ask_lang,
             alert_msg: None,
+            custom_background: custom_bg,
+            bg_tex: None,
+            update_available: false,
+            latest_version: None,
+            updating: false,
+            update_status: String::new(),
             tx,
             rx,
             window_proxy,
@@ -515,7 +580,144 @@ impl SklApp {
         };
 
         app.load_data_async(ctx);
+        
+        // Load custom background if configured
+        if let Some(ref bg_path) = app.custom_background {
+            app.bg_tex = load_custom_bg(ctx, bg_path);
+        }
+        
+        // Spawn update check
+        app.spawn_update_check(ctx);
+        
         app
+    }
+
+    fn spawn_update_check(&self, ctx: &egui::Context) {
+        let current_ver = crate::config::APP_VER;
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            match check_for_updates(current_ver) {
+                Ok(Some(latest)) => {
+                    tx.send(UiEvent::UpdateAvailable(latest)).ok();
+                    ctx_clone.request_repaint();
+                }
+                Ok(None) => {
+                    tx.send(UiEvent::UpdateAvailable(String::new())).ok();
+                }
+                Err(_) => {
+                    // Silently ignore update check errors
+                }
+            }
+        });
+    }
+
+    fn load_custom_bg(&mut self, ctx: &egui::Context) {
+        if let Some(ref bg_path) = self.custom_background {
+            self.bg_tex = load_custom_bg(ctx, bg_path);
+        } else {
+            self.bg_tex = None;
+        }
+    }
+
+    fn start_auto_update(&mut self, ctx: &egui::Context) {
+        if self.updating {
+            return;
+        }
+        let s = i18n::strings(self.lang);
+        self.updating = true;
+        self.update_status = s.update_downloading.to_string();
+        ctx.request_repaint();
+
+        let latest_version = self.latest_version.clone().unwrap_or_default();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            // Download the installer from GitHub releases
+            // Windows: SKL-Launcher-Setup.exe, Linux: SKL-Launcher-Linux.tar.gz
+            let installer_url = if cfg!(target_os = "windows") {
+                format!(
+                    "https://github.com/Skull0ks/SKL-Launcher/releases/download/v{}/SKL-Launcher-Setup.exe",
+                    latest_version
+                )
+            } else {
+                format!(
+                    "https://github.com/Skull0ks/SKL-Launcher/releases/download/v{}/SKL-Launcher-Linux.tar.gz",
+                    latest_version
+                )
+            };
+
+            let temp_dir = std::env::temp_dir();
+            let installer_path = if cfg!(target_os = "windows") {
+                temp_dir.join("SKL-Launcher-Setup.exe")
+            } else {
+                temp_dir.join("SKL-Launcher-Linux.tar.gz")
+            };
+
+            let client = reqwest::blocking::Client::builder()
+                .user_agent("SKL-Launcher")
+                .timeout(std::time::Duration::from_secs(60))
+                .build();
+
+            let mut success = false;
+            if let Ok(client) = client {
+                if let Ok(resp) = client.get(&installer_url).send() {
+                    if resp.status().is_success() {
+                        if let Ok(mut file) = std::fs::File::create(&installer_path) {
+                            if let Ok(bytes) = resp.bytes() {
+                                if std::io::Write::write_all(&mut file, &bytes).is_ok() {
+                                    success = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if success {
+                tx.send(UiEvent::AutoUpdateProgress(s.update_installing.to_string())).ok();
+                ctx_clone.request_repaint();
+
+                if cfg!(target_os = "windows") {
+                    // Run the Windows installer silently
+                    let _current_exe = std::env::current_exe().unwrap_or_default();
+                    let status = std::process::Command::new("cmd")
+                        .args(["/C", "start", "/wait", installer_path.to_str().unwrap(), "/S"])
+                        .status();
+
+                    if status.map(|s| s.success()).unwrap_or(false) {
+                        tx.send(UiEvent::AutoUpdateDone).ok();
+                    } else {
+                        tx.send(UiEvent::AutoUpdateError(s.update_error.to_string())).ok();
+                    }
+                } else {
+                    // On Linux, extract the tar.gz and replace the binary
+                    let status = std::process::Command::new("tar")
+                        .args(["-xzf", installer_path.to_str().unwrap(), "-C", temp_dir.to_str().unwrap()])
+                        .status();
+
+                    if status.map(|s| s.success()).unwrap_or(false) {
+                        // Try to replace the current executable
+                        let current_exe = std::env::current_exe().unwrap_or_default();
+                        let extracted_binary = temp_dir.join("skl-launcher");
+                        if extracted_binary.exists() {
+                            let _ = std::fs::copy(&extracted_binary, &current_exe);
+                            let _ = std::process::Command::new("chmod")
+                                .args(["+x", current_exe.to_str().unwrap()])
+                                .status();
+                        }
+                        tx.send(UiEvent::AutoUpdateDone).ok();
+                    } else {
+                        tx.send(UiEvent::AutoUpdateError(s.update_error.to_string())).ok();
+                    }
+                }
+                ctx_clone.request_repaint();
+            } else {
+                tx.send(UiEvent::AutoUpdateError(s.update_error.to_string())).ok();
+                ctx_clone.request_repaint();
+            }
+        });
     }
 
     fn save_cfg(&mut self) {
@@ -524,6 +726,7 @@ impl SklApp {
         self.cfg.loader = self.loader.as_str().to_string();
         self.cfg.snap = self.snap;
         self.cfg.version = self.selected_mc.clone();
+        self.cfg.custom_background = self.custom_background.clone();
         self.cfg.save(&self.paths.config);
     }
 
@@ -829,6 +1032,30 @@ impl SklApp {
                     self.progress_total = 1;
                     self.update_installed();
                 }
+                UiEvent::UpdateAvailable(latest) => {
+                    if latest.is_empty() {
+                        self.update_available = false;
+                        self.latest_version = None;
+                    } else {
+                        self.update_available = true;
+                        self.latest_version = Some(latest);
+                    }
+                }
+                UiEvent::AutoUpdateProgress(msg) => {
+                    self.update_status = msg;
+                }
+                UiEvent::AutoUpdateDone => {
+                    self.updating = false;
+                    self.update_available = false;
+                    self.latest_version = None;
+                    self.update_status = String::new();
+                    let s = i18n::strings(self.lang);
+                    self.alert_msg = Some(format!("{}\n{}", s.update_done, s.restart_required));
+                }
+                UiEvent::AutoUpdateError(err) => {
+                    self.updating = false;
+                    self.update_status = err;
+                }
             }
         }
     }
@@ -920,7 +1147,7 @@ impl SklApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(420.0, 410.0))
+            .fixed_size(Vec2::new(420.0, 520.0))
             .frame(
                 Frame::window(&ctx.style())
                     .fill(CARD)
@@ -929,9 +1156,10 @@ impl SklApp {
                     .rounding(Rounding::ZERO),
             )
             .show(ctx, |ui| {
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.label(RichText::new(s.settings).size(18.0).strong().color(FG));
-                    ui.add_space(12.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.label(RichText::new(s.settings).size(18.0).strong().color(FG));
+                        ui.add_space(12.0);
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(s.ram).size(10.0).strong().color(MUTED));
@@ -969,6 +1197,68 @@ impl SklApp {
                     }
 
                     ui.add_space(14.0);
+
+                    // Custom background selector
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(s.background).size(10.0).strong().color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let w = ui.available_width().min(180.0);
+                            if draw_flat_button(ui, s.select_bg, 12.0, true, FIELD, mix(FIELD, ACC, 0.25), FG, w, 28.0).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                                    .pick_file() {
+                                    self.custom_background = Some(path.to_string_lossy().to_string());
+                                    self.load_custom_bg(ctx);
+                                    self.save_cfg();
+                                }
+                            }
+                        });
+                    });
+                    
+                    if self.custom_background.is_some() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(ui.available_width() - 180.0);
+                            if draw_flat_button(ui, s.clear_bg, 12.0, false, FIELD, mix(FIELD, ACC, 0.25), MUTED, 180.0, 24.0).clicked() {
+                                self.custom_background = None;
+                                self.bg_tex = None;
+                                self.save_cfg();
+                            }
+                        });
+                    }
+
+                    ui.add_space(14.0);
+
+                    // Update check section
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(s.check_updates).size(10.0).strong().color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let w = ui.available_width().min(180.0);
+                            if draw_flat_button(ui, s.check_updates, 12.0, true, FIELD, mix(FIELD, ACC, 0.25), FG, w, 28.0).clicked() {
+                                self.spawn_update_check(ctx);
+                            }
+                        });
+                    });
+                    
+                    if self.update_available {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(s.update_available).size(12.0).strong().color(ACC));
+                        if let Some(ref latest) = self.latest_version {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{}: {}", s.current_version, crate::config::APP_VER)).size(11.0).color(MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{}: {}", s.latest_version, latest)).size(11.0).strong().color(ACC));
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let w = ui.available_width();
+                            if draw_flat_button(ui, "🌐 GitHub Releases", 12.0, true, ACC, ACC2, DARK_FG, w, 28.0).clicked() {
+                                let _ = open::that("https://github.com/Skull0ks/SKL-Launcher/releases");
+                            }
+                        }
+                    }
+
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(s.language).size(10.0).strong().color(MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -994,6 +1284,7 @@ impl SklApp {
                         self.show_settings = false;
                     }
                 });
+            });
             });
         if !open {
             self.show_settings = false;
@@ -1103,6 +1394,19 @@ impl SklApp {
             .frame(Frame::central_panel(&ctx.style()).fill(BG).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
+                
+                // Draw custom background if set
+                if let Some(ref bg_tex) = self.bg_tex {
+                    ui.painter().image(
+                        bg_tex.id(),
+                        panel_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    // Dark overlay for readability
+                    ui.painter().rect_filled(panel_rect, Rounding::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 180));
+                }
+                
                 self.update_and_draw_particles(ui, panel_rect);
 
                 let w = panel_rect.width();
@@ -1128,6 +1432,35 @@ impl SklApp {
                         self.show_settings = true;
                     }
                 });
+
+                // Update notification button в левом верхнем углу
+                if self.update_available && !self.updating {
+                    let update_rect = Rect::from_min_size(
+                        Pos2::new(panel_rect.min.x + 16.0, panel_rect.min.y + 12.0),
+                        Vec2::new(80.0, 28.0),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(update_rect), |ui| {
+                        let mut update_resp = draw_flat_button(
+                            ui, s.update_btn, 11.0, true, ACC, ACC2, DARK_FG, 80.0, 28.0
+                        );
+                        if let Some(ref latest) = self.latest_version {
+                            update_resp = update_resp.on_hover_text(format!("{} v{}", s.update_available, latest));
+                        }
+                        if update_resp.clicked() {
+                            self.start_auto_update(ctx);
+                        }
+                    });
+                } else if self.updating {
+                    let update_rect = Rect::from_min_size(
+                        Pos2::new(panel_rect.min.x + 16.0, panel_rect.min.y + 12.0),
+                        Vec2::new(120.0, 28.0),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(update_rect), |ui| {
+                        draw_flat_button(
+                            ui, &self.update_status, 11.0, false, BUSY_BG, BUSY_BG, MUTED, 120.0, 28.0
+                        );
+                    });
+                }
 
                 // Заголовок строго по центру
                 let logo_sz = fs * 1.25;

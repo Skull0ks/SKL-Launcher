@@ -8,6 +8,8 @@ fn main() {
         res.set("CompanyName", "Skull0ks");
         res.set("LegalCopyright", "Skull0ks");
         res.set("OriginalFilename", "SKL Launcher.exe");
+        res.set("FileVersion", "1.0.4.0");
+        res.set("ProductVersion", "1.0.4.0");
         if let Err(e) = res.compile() {
             eprintln!("cargo:warning=winresource failed: {}", e);
         }

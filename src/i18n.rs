@@ -69,6 +69,20 @@ pub struct Strings {
     pub dl_libs: &'static str,
     pub dl_assets: &'static str,
     pub newver: &'static str,
+    pub background: &'static str,
+    pub select_bg: &'static str,
+    pub clear_bg: &'static str,
+    pub update_available: &'static str,
+    pub check_updates: &'static str,
+    pub current_version: &'static str,
+    pub latest_version: &'static str,
+    pub update_btn: &'static str,
+    pub update_downloading: &'static str,
+    pub update_installing: &'static str,
+    pub update_done: &'static str,
+    pub update_error: &'static str,
+    pub restart_required: &'static str,
+    pub updating: &'static str,
 }
 
 pub const RU: Strings = Strings {
@@ -111,6 +125,20 @@ pub const RU: Strings = Strings {
     dl_libs: "Скачиваю библиотеки...",
     dl_assets: "Скачиваю ресурсы...",
     newver: "Новые версии: ",
+    background: "Фон",
+    select_bg: "Выбрать фон",
+    clear_bg: "Убрать фон",
+    update_available: "Доступно обновление!",
+    check_updates: "Проверить обновления",
+    current_version: "Текущая версия",
+    latest_version: "Последняя версия",
+    update_btn: "Обновить",
+    updating: "Обновление...",
+    update_downloading: "Скачивание обновления...",
+    update_installing: "Установка обновления...",
+    update_done: "Обновление завершено!",
+    update_error: "Ошибка обновления",
+    restart_required: "Перезапустите лаунчер",
 };
 
 pub const EN: Strings = Strings {
@@ -153,6 +181,20 @@ pub const EN: Strings = Strings {
     dl_libs: "Downloading libraries...",
     dl_assets: "Downloading assets...",
     newver: "New versions: ",
+    background: "Background",
+    select_bg: "Select background",
+    clear_bg: "Clear background",
+    update_available: "Update available!",
+    check_updates: "Check for updates",
+    current_version: "Current version",
+    latest_version: "Latest version",
+    update_btn: "Update",
+    updating: "Updating...",
+    update_downloading: "Downloading update...",
+    update_installing: "Installing update...",
+    update_done: "Update complete!",
+    update_error: "Update error",
+    restart_required: "Restart launcher",
 };
 
 pub fn strings(lang: Lang) -> &'static Strings {

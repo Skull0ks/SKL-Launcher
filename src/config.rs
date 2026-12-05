@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use sysinfo::System;
 
 pub const APP_NAME: &str = "SKL Launcher";
-pub const APP_VER: &str = "1.0.3";
+pub const APP_VER: &str = "1.0.4";
 pub const SHARED_DIRS: &[&str] = &["mods", "resourcepacks", "shaderpacks"];
 
 #[cfg(target_os = "windows")]
@@ -81,6 +81,7 @@ pub struct Config {
     pub close_on_launch: bool,
     pub anim: bool,
     pub shared_folders: bool,
+    pub custom_background: Option<String>,
 }
 
 impl Default for Config {
@@ -95,6 +96,7 @@ impl Default for Config {
             close_on_launch: true,
             anim: true,
             shared_folders: true,
+            custom_background: None,
         }
     }
 }
