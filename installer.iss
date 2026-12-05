@@ -1,6 +1,6 @@
 ﻿; Скрипт установщика SKL Launcher (Inno Setup 6)
 #define MyAppName "SKL Launcher"
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.0.5"
 #define MyAppExe "SKL Launcher.exe"
 
 [Setup]
@@ -12,7 +12,7 @@ AppCopyright=Skull0ks
 VersionInfoCompany=Skull0ks
 VersionInfoDescription=SKL Launcher Setup
 VersionInfoProductName=SKL Launcher
-VersionInfoVersion=1.0.3.0
+VersionInfoVersion=1.0.5.0
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
